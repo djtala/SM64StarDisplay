@@ -57,6 +57,8 @@ namespace StarDisplay
 
         byte[] otherStars = new byte[0x8000];
 
+        string eepPath;
+
         public MainWindow()
         {
             InitializeComponent();
@@ -206,7 +208,8 @@ namespace StarDisplay
             "mupen64",
             "retroarch",
             "wine-preloader",
-            "RMG"
+            "RMG",
+            "ares"
         };
 
         private Process FindEmulatorProcess()
@@ -314,7 +317,7 @@ namespace StarDisplay
                 isEmulatorStarted = true;
 
                 // Well, that's just a minor magic but it works
-                if (mm.GetTitle().Contains("-"))
+                if (mm.CheckHackLoaded())
                     isHackLoaded = true;
 
                 if (!mm.isMagicDone())
@@ -476,13 +479,27 @@ namespace StarDisplay
                     }
                 }
 
+                var actions = sm.GetConfig(MainWindowsSettingsAction.collectablesOnlyConfigureName, false) ?
+                    mm.GetCollectablesOnlyDrawActions(ld, rm) :
+                    mm.GetDrawActions(ld, rm, enableLockoutToolStripMenuItem.Checked ? otherStars : null, layoutOff, sm.GetConfig("StarLayoutInitAction_limit", 30));
+
+                if (actions == null) return;
+
+                int lineOffset = 0;
+                foreach (var entry in actions)
+                {
+                    lineOffset += entry.GetLength(gm, lineOffset, sm);
+                }
+                int height = (int)(lineOffset * gm.SHeight) + 10;
+
                 //Display stars routine
-                baseImage = new Bitmap(starPicture.Width, starPicture.Width * 4);
+                baseImage = new Bitmap(starPicture.Width, height);
 
                 Graphics baseGraphics = Graphics.FromImage(baseImage);
                 baseGraphics.Clear(Color.Black);
                 baseGraphics.TextRenderingHint = TextRenderingHint.AntiAlias;
                 gm.graphics = Graphics.FromImage(baseImage);
+                gm.height = height;
 
                 if (!sm.GetConfig(MainWindowsSettingsAction.collectablesOnlyConfigureName, false))
                 {
@@ -530,24 +547,18 @@ namespace StarDisplay
                     InvalidateCache();
                 }
 
-                int lineOffset = 0;
-                var actions = sm.GetConfig(MainWindowsSettingsAction.collectablesOnlyConfigureName, false) ?
-                    mm.GetCollectablesOnlyDrawActions(ld, rm) : 
-                    mm.GetDrawActions(ld, rm, enableLockoutToolStripMenuItem.Checked ? otherStars : null, layoutOff, sm.GetConfig("StarLayoutInitAction_limit", 30));
-
-                if (actions == null) return;
-
+                lineOffset = 0;
                 foreach (var entry in actions)
                 {
                     lineOffset += entry.Execute(gm, lineOffset, sm);
                 }
-                
+
                 baseGraphics.Dispose();
                 this.SafeInvoke(delegate {
                     menuStrip.Enabled = true;
                     starPicture.Image = baseImage;
-                    starPicture.Height = (int) (lineOffset * gm.SHeight) + 10;
-                    this.Height = (int)(lineOffset * gm.SHeight) + 48;
+                    starPicture.Height = height;
+                    this.Height = height + 38;
                 });
             }
             catch (Win32Exception)
@@ -1208,6 +1219,92 @@ namespace StarDisplay
             InvalidateCache();
         }
 
+        private void completeFileToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (mm == null || mm.GetStars() == null) return;
+
+            DialogResult r = MessageBox.Show("Give file " + (char)('A' + mm.SelectedFile) + " all stars, keys and caps?", "100% File", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+            if (r != DialogResult.OK) return;
+
+            mm.CompleteFile(ld);
+            InvalidateCache();
+        }
+
+        private void saveFileToEEPToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (mm == null || mm.GetStars() == null) return;
+
+            if (!mm.GetProcessName().Contains("project64"))
+            {
+                return;
+            }
+
+            // Luna-PJ64 keeps saves in %AppData%\Luna-Project64\Save\<internal name>.eep
+            string path = null;
+            string romName = mm.GetRomInternalName();
+            string saveDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Luna-Project64", "Save");
+
+            if (!Directory.Exists(saveDir))
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(romName) && File.Exists(Path.Combine(saveDir, romName + ".eep")))
+                path = Path.Combine(saveDir, romName + ".eep");
+
+            if (path == null)
+            {
+                // Not found there (custom save dir or another emulator), so ask
+                SaveFileDialog sfd = new SaveFileDialog
+                {
+                    Filter = "EEPROM save (*.eep)|*.eep|All files (*.*)|*.*",
+                    OverwritePrompt = false,
+                    Title = "Save file " + (char)('A' + mm.SelectedFile) + " into .eep"
+                };
+                if (eepPath != null)
+                {
+                    sfd.InitialDirectory = Path.GetDirectoryName(eepPath);
+                    sfd.FileName = Path.GetFileName(eepPath);
+                }
+                else
+                {
+                    if (Directory.Exists(saveDir))
+                        sfd.InitialDirectory = saveDir;
+                    if (!string.IsNullOrEmpty(romName))
+                        sfd.FileName = romName + ".eep";
+                }
+
+                if (sfd.ShowDialog() != DialogResult.OK) return;
+                path = sfd.FileName;
+            }
+
+            try
+            {
+                byte[] fileData = mm.GetEEPROMFileData();
+                int fileOffset = mm.SelectedFile * fileData.Length;
+                // 4 files followed by 2 copies of main menu data
+                int minLength = 4 * fileData.Length + 0x40;
+
+                // The emulator keeps the .eep open, so share access with it
+                using (FileStream fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    byte[] eep = new byte[Math.Max(fs.Length, Math.Max(minLength, 0x200))];
+                    fs.Read(eep, 0, (int)fs.Length);
+
+                    Array.Copy(fileData, 0, eep, fileOffset, fileData.Length);
+                    fs.Seek(0, SeekOrigin.Begin);
+                    fs.Write(eep, 0, eep.Length);
+                }
+                eepPath = path;
+
+                MessageBox.Show("File " + (char)('A' + mm.SelectedFile) + " saved to " + path, "Save to .eep", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Can't save .eep: " + ex.Message, "Save to .eep", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
+            }
+        }
+
         private void editComponentsToolStripMenuItem_Click(object sender, EventArgs e)
         {
             ActionMaskForm amf = new ActionMaskForm(componentsClasses, sm);
@@ -1300,8 +1397,6 @@ namespace StarDisplay
 
         private void MainWindow_Resize(object sender, EventArgs e)
         {
-            Console.WriteLine(this.Width);
-
             if (starPicture != null)
                 starPicture.Width = this.Width;
 

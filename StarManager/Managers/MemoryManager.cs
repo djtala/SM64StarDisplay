@@ -1,13 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Collections;
 using System.Diagnostics;
 using System.Linq;
 using LiveSplit.ComponentUtil;
 using System.IO;
 using System.Drawing;
-using System.Windows.Forms;
-using System.Runtime.InteropServices;
 
 namespace StarDisplay
 {
@@ -98,6 +95,9 @@ namespace StarDisplay
         IntPtr netHookPtr;
         uint netStatesOff;
 
+        IntPtr raLunaPtr; UInt32 raLuna;
+        IntPtr raHardcorePtr; UInt32 raHardcore;
+
         public bool isStarsInvalidated = false;
 
         private int selectedFile;
@@ -155,46 +155,6 @@ namespace StarDisplay
             var name = Process.ProcessName.ToLower();
             int offset = 0;
 
-            if (name.Contains("project64") || name.Contains("wine-preloader"))
-            {
-                DeepPointer[] ramPtrBaseSuggestionsDPtrs = { new DeepPointer("Project64.exe", 0xD6A1C),     //1.6
-                    new DeepPointer("RSP 1.7.dll", 0x4C054), new DeepPointer("RSP 1.7.dll", 0x44B5C),        //2.3.2; 2.4
-                };
-
-                DeepPointer[] romPtrBaseSuggestionsDPtrs = { new DeepPointer("Project64.exe", 0xD6A2C),     //1.6
-                    new DeepPointer("RSP 1.7.dll", 0x4C050), new DeepPointer("RSP 1.7.dll", 0x44B58)        //2.3.2; 2.4
-                };
-
-                // Time to generate some addesses for magic check
-                foreach (DeepPointer romSuggestionPtr in romPtrBaseSuggestionsDPtrs)
-                {
-                    int ptr = -1;
-                    try
-                    {
-                        ptr = romSuggestionPtr.Deref<int>(Process);
-                        romPtrBaseSuggestions.Add(ptr);
-                    }
-                    catch (Exception)
-                    {
-                        continue;
-                    }
-                }
-
-                foreach (DeepPointer ramSuggestionPtr in ramPtrBaseSuggestionsDPtrs)
-                {
-                    int ptr = -1;
-                    try
-                    {
-                        ptr = ramSuggestionPtr.Deref<int>(Process);
-                        ramPtrBaseSuggestions.Add(ptr);
-                    }
-                    catch (Exception)
-                    {
-                        continue;
-                    }
-                }
-            }
-
             if (name.Contains("mupen64"))
             {
                 if (name == "mupen64")
@@ -225,6 +185,11 @@ namespace StarDisplay
                 offset = 0;
             }
 
+            if (name.Contains("rmg"))
+            {
+                offset = 0x40;
+            }
+
             if (name.Contains("retroarch"))
             {
                 ramPtrBaseSuggestions.Add(0x80000000);
@@ -233,7 +198,7 @@ namespace StarDisplay
             }
 
             // Process.ProcessName;
-            mm = new MagicManager(Process, romPtrBaseSuggestions.ToArray(), ramPtrBaseSuggestions.ToArray(), offset, name.Contains("retroarch"));
+            mm = new MagicManager(Process, romPtrBaseSuggestions.ToArray(), ramPtrBaseSuggestions.ToArray(), offset, name.Contains("ares"));
 
             isDecomp = mm.isDecomp;
             verificationPtr = new IntPtr((long) (mm.ramPtrBase + mm.verificationOffset));
@@ -275,6 +240,9 @@ namespace StarDisplay
             netCodePtr = new IntPtr((long)(mm.ramPtrBase + 0x26000));
             netHookPtr = new IntPtr((long)(mm.ramPtrBase + 0x38a3c + 0x245000)); // 0x5840c
             netStatesOff = BitConverter.ToUInt32(data, 8) - 0x80000000;
+
+            raLunaPtr = new IntPtr((long)(mm.ramPtrBase + 0x800000));
+            raHardcorePtr = new IntPtr((long)(mm.ramPtrBase + 0x800010));
 
             bool wasSet = false;
             if (!wasSet)
@@ -328,6 +296,8 @@ namespace StarDisplay
             }
 
             RomCRC = Process.ReadValue<UInt16>(romCRCPtr);
+            raHardcore = Process.ReadValue<UInt32>(raHardcorePtr);
+            raLuna = Process.ReadValue<UInt32>(raLunaPtr);
         }
 
         public void DeleteStars()
@@ -496,9 +466,23 @@ namespace StarDisplay
                 if (rom != null) break;
             }
             if (rom == null) return null;
-            for (int i = 0; i < romSize; i += 4)
+            unsafe
             {
-                Array.Reverse(rom, i, 4);
+                fixed (byte* p = rom)
+                {
+                    for (int i = 0; i < romSize; i += 4)
+                    {
+                        byte t;
+
+                        t = rom[i];
+                        rom[i] = rom[i + 3];
+                        rom[i + 3] = t;
+
+                        t = rom[i + 1];
+                        rom[i + 1] = rom[i + 2];
+                        rom[i + 2] = t;
+                    }
+                }
             }
             return rom;
         }
@@ -825,6 +809,65 @@ namespace StarDisplay
             Process.WriteBytes(filePtr, stars);
         }
 
+        // Sets every star from the layout, plus caps, keys, doors and other progression flags
+        public void CompleteFile(LayoutDescriptionEx ld)
+        {
+            byte[] stars = (byte[]) Stars.Clone();
+
+            foreach (var descr in ld.courseDescription.Concat(ld.secretDescription))
+            {
+                if (descr is StarsLineDescription sld && sld.offset < FileLength)
+                    stars[sld.offset] |= sld.starMask;
+            }
+
+            // Save flags are a big-endian u32 at 0x08
+            stars[0x0B] = 0xFF; // file exists, wing/metal/vanish caps, keys 1/2, basement/upstairs doors
+            stars[0x0A] = 0xFF; // DDD moved back, moat drained, PSS/WF/CCM/JRB/BitDW/BitFS star doors
+            stars[0x09] |= 0x10; // 50 star door
+
+            // Cannon for course N is the 0x80 bit of courseStars[N]
+            if (FileLength / 2 == 0x38)
+            {
+                for (int i = 0x0C + 1; i < 0x0C + 25; i++)
+                    stars[i] |= 0x80;
+            }
+
+            WriteToFile(stars, ld);
+        }
+
+        // Selected file in EEPROM byte order with both copies made valid
+        public byte[] GetEEPROMFileData()
+        {
+            int copySize = FileLength / 2;
+            byte[] data = new byte[FileLength];
+            Array.Copy(Stars, 0, data, 0, copySize);
+
+            // SaveBlockSignature: magic 'DA' followed by a sum of all preceding bytes
+            data[copySize - 4] = 0x44;
+            data[copySize - 3] = 0x41;
+            ushort checksum = 0;
+            for (int i = 0; i < copySize - 2; i++)
+                checksum += data[i];
+            data[copySize - 2] = (byte)(checksum >> 8);
+            data[copySize - 1] = (byte)checksum;
+
+            Array.Copy(data, 0, data, copySize, copySize);
+            return data;
+        }
+
+        // ROM header name, which PJ64 uses as the save file name
+        public string GetRomInternalName()
+        {
+            byte[] name = Process.ReadBytes(romPtr + 0x20, 20);
+            if (name == null) return null;
+            for (int i = 0; i < name.Length; i += 4)
+                Array.Reverse(name, i, 4);
+
+            int length = Array.IndexOf(name, (byte)0);
+            if (length < 0) length = name.Length;
+            return System.Text.Encoding.Default.GetString(name, 0, length).TrimEnd(' ');
+        }
+
         public void WriteNetState(int id, byte[] data)
         {
             if (data is object)
@@ -861,10 +904,19 @@ namespace StarDisplay
             }
         }
 
-        public string GetTitle()
+        public bool CheckHackLoaded()
         {
             Process.Refresh();
-            return Process.MainWindowTitle;
+            if (Process.ProcessName.Equals("ares"))
+            {
+                return !Process.MainWindowTitle.StartsWith("ares ");
+            }
+            return Process.MainWindowTitle.Contains("-");
+        }
+
+        public string GetProcessName()
+        {
+            return Process.ProcessName.ToLower();
         }
 
         public void WriteWarp(byte warpID, byte levelID, byte areaID)
