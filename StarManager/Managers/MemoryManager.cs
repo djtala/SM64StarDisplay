@@ -645,7 +645,7 @@ namespace StarDisplay
             IntPtr ObjPoolPtr1 = new IntPtr((long)(mm.ramPtrBase + 0x2C99C4));
             IntPtr ObjPoolPtr2 = new IntPtr((long)(mm.ramPtrBase + 0x2C99C8));
             byte ptr1 = Process.ReadValue<byte>(ObjPoolPtr1);
-            byte[] ptr2 = Process.ReadBytes(ObjPoolPtr2, 2);
+            byte[] ptr2 = Process.ReadBytes(ObjPoolPtr2, 0x2);
             if (ptr2[1] >= 0x80)
             {
                 ptr1--;
@@ -659,9 +659,13 @@ namespace StarDisplay
         {
             int count = 0;
 
-            UInt32 address = GetObjPoolAddress();
+            UInt32 address = 0x33D488;
+            IntPtr firstObjectPtr = new IntPtr((long)(mm.ramPtrBase + address));
+            byte[] firstObjectData = Process.ReadBytes(firstObjectPtr, 0x260);
+            if (firstObjectData[0]==0)
+                address = GetObjPoolAddress();
 
-            for (int i = 0; i < 350 /*ext obj limit*/; i++)
+            for (int i = 0; i < 450 /*ext obj limit*/; i++)
             {
                 IntPtr currentObjectPtr = new IntPtr((long) (mm.ramPtrBase + address));
                 byte[] data = Process.ReadBytes(currentObjectPtr, 0x260);
@@ -681,7 +685,7 @@ namespace StarDisplay
                 }
 
                 address = BitConverter.ToUInt32(data, 0x8) & 0x7FFFFFFF;
-                if (address == GetObjPoolAddress() || address == 0)
+                if (address == 0x33D488 || address == 0 || address == GetObjPoolAddress())
                     break;
             }
             return count;
@@ -691,9 +695,13 @@ namespace StarDisplay
         {
             int count = 0;
 
-            UInt32 address = GetObjPoolAddress();
+            UInt32 address = 0x33D488;
+            IntPtr firstObjectPtr = new IntPtr((long)(mm.ramPtrBase + address));
+            byte[] firstObjectData = Process.ReadBytes(firstObjectPtr, 0x260);
+            if (firstObjectData[0] == 0)
+                address = GetObjPoolAddress();
 
-            for (int i = 0; i < 350 /*ext obj limit*/; i++)
+            for (int i = 0; i < 450 /*ext obj limit*/; i++)
             {
                 IntPtr currentObjectPtr = new IntPtr((long)(mm.ramPtrBase + address));
                 byte[] data = Process.ReadBytes(currentObjectPtr, 0x260);
@@ -716,7 +724,7 @@ namespace StarDisplay
                 }
 
                 address = BitConverter.ToUInt32(data, 0x8) & 0x7FFFFFFF;
-                if (address == GetObjPoolAddress() || address == 0)
+                if (address == 0x33D488 || address == 0 || address == GetObjPoolAddress())
                     break;
             }
             //Console.WriteLine();
